@@ -37,20 +37,26 @@ def test_source_receipt_rejects_unsupported_version_values(version) -> None:
         )
 
 
+def _multibyte_id(prefix: str, index: int) -> str:
+    stem = f"{prefix}-{index:04d}-"
+    remaining = 512 - len(stem.encode("utf-8"))
+    return stem + "é" * (remaining // 2)
+
+
 def _receipt_record(
     *,
     index: int = 0,
-    source_id: str = "source",
-    copy_id: str = "copy",
+    source_id: str | None = None,
+    copy_id: str | None = None,
     guard_captured_at: datetime | None = datetime(2026, 12, 15, 12, 0, 1, 123456, tzinfo=UTC),
+    recorded_at: datetime = datetime(2026, 12, 15, 12, 0, 1, 123456, tzinfo=UTC),
 ) -> SourceReceiptRecord:
-    recorded_at = datetime(2026, 12, 15, 12, 0, 1, 123456, tzinfo=UTC)
     return SourceReceiptRecord(
         receipt=SourceReceipt(
             team_id=7,
             target_generation="sharded_events-v1",
-            source_id=source_id,
-            copy_id=copy_id,
+            source_id=source_id if source_id is not None else f"source-{index}",
+            copy_id=copy_id if copy_id is not None else f"copy-{index}",
             inserted_at=None,
             recorded_at=recorded_at,
         ),
@@ -119,15 +125,47 @@ def test_serializer_refuses_unguarded_evidence() -> None:
         list(iter_source_receipts_jsonl_batches([unguarded]))
 
 
+def test_serializer_clamps_recorded_at_to_guard_captured_at() -> None:
+    guard_captured_at = datetime(2026, 12, 15, 12, 0, 1, 123456, tzinfo=UTC)
+    record = _receipt_record(
+        guard_captured_at=guard_captured_at,
+        recorded_at=guard_captured_at + timedelta(hours=1),
+    )
+    payload = json.loads(serialize_source_receipts_jsonl([record]))
+    assert payload["recorded_at"] == "2026-12-15T12:00:01.123456Z"
+
+
+def test_source_receipt_key_enforces_utf8_byte_limits_and_int64_team_id() -> None:
+    max_id = "é" * 256
+    assert len(max_id.encode("utf-8")) == 512
+    key = SourceReceiptKey(team_id=(1 << 63) - 1, target_generation="g", source_id=max_id, copy_id=max_id)
+    assert key.source_id == max_id
+    with pytest.raises(ValueError, match="512 UTF-8 bytes"):
+        SourceReceiptKey(team_id=1, target_generation="g", source_id=max_id + "a", copy_id="c")
+    for invalid_team_id in [True, 0, -1, 1 << 63]:
+        with pytest.raises(ValueError, match="64-bit integer"):
+            SourceReceiptKey(team_id=invalid_team_id, target_generation="g", source_id="s", copy_id="c")
+
+
 def test_jsonl_batches_respect_record_and_byte_bounds() -> None:
     records = [_receipt_record(index=index) for index in range(MAX_SOURCE_RECEIPT_JSONL_RECORDS + 1)]
+    assert len({record.receipt.key for record in records}) == len(records)
     batches = list(iter_source_receipts_jsonl_batches(records))
     assert [len(batch.splitlines()) for batch in batches] == [MAX_SOURCE_RECEIPT_JSONL_RECORDS, 1]
     assert all(len(batch.encode("utf-8")) <= MAX_SOURCE_RECEIPT_JSONL_BYTES for batch in batches)
     with pytest.raises(ValueError):
         serialize_source_receipts_jsonl(records)
 
-    multibyte_records = [_receipt_record(index=index, source_id="é" * 512, copy_id="é" * 512) for index in range(600)]
+    multibyte_records = [
+        _receipt_record(
+            index=index,
+            source_id=_multibyte_id("source", index),
+            copy_id=_multibyte_id("copy", index),
+        )
+        for index in range(MAX_SOURCE_RECEIPT_JSONL_RECORDS)
+    ]
+    assert len({record.receipt.key for record in multibyte_records}) == len(multibyte_records)
+    assert all(len(record.receipt.source_id.encode("utf-8")) <= 512 for record in multibyte_records)
     multibyte_batches = list(iter_source_receipts_jsonl_batches(multibyte_records))
     assert len(multibyte_batches) > 1
     assert all(len(batch.encode("utf-8")) <= MAX_SOURCE_RECEIPT_JSONL_BYTES for batch in multibyte_batches)
@@ -141,7 +179,12 @@ def test_jsonl_batches_respect_record_and_byte_bounds() -> None:
     records_by_bytes = MAX_SOURCE_RECEIPT_JSONL_BYTES // per_line
     assert records_by_bytes < MAX_SOURCE_RECEIPT_JSONL_RECORDS
     boundary_records = [
-        _receipt_record(index=index, source_id="é" * 512, copy_id="é" * 512) for index in range(records_by_bytes + 1)
+        _receipt_record(
+            index=index,
+            source_id=_multibyte_id("source", index),
+            copy_id=_multibyte_id("copy", index),
+        )
+        for index in range(records_by_bytes + 1)
     ]
     boundary_batches = list(iter_source_receipts_jsonl_batches(boundary_records))
     assert [len(batch.splitlines()) for batch in boundary_batches] == [records_by_bytes, 1]
@@ -177,9 +220,11 @@ def test_lookup_treats_any_replica_tombstone_as_erased(monkeypatch) -> None:
         (7, key.source_id, key.copy_id, 1, now, 1),
     ]
     queries = []
+    query_settings = []
 
     def fake_sync_execute(query, args=None, settings=None, **kwargs):
         queries.append(query)
+        query_settings.append(settings)
         if "clusterAllReplicas" in query:
             return guard_rows
         return [receipt_row]
@@ -187,15 +232,42 @@ def test_lookup_treats_any_replica_tombstone_as_erased(monkeypatch) -> None:
     monkeypatch.setattr("posthog.clickhouse.client.sync_execute", fake_sync_execute)
     result = lookup_source_receipts(target_generation=generation, target_table="sharded_events", keys=[key])[key]
     assert result.status is SourceReceiptLookupStatus.MISSING
-    assert any("clusterAllReplicas" in query for query in queries)
+    guard_query = next(query for query in queries if "clusterAllReplicas" in query)
+    assert "AND (team_id, key_hash) IN" in guard_query
+    assert "hex(sipHash128(%(source_id_0)s, %(copy_id_0)s))" in guard_query
+    assert query_settings[1] == {
+        "skip_unavailable_shards": 0,
+        "fallback_to_stale_replicas_for_distributed_queries": 0,
+    }
+
+
+def test_lookup_fails_closed_when_guard_replicas_are_unavailable(monkeypatch) -> None:
+    generation = resolve_target_generation("sharded_events")
+    key = SourceReceiptKey(
+        team_id=7, target_generation=generation, source_id="source-unavailable", copy_id="copy-unavailable"
+    )
+    event_uuid = uuid4()
+    now = datetime.now(UTC)
+    receipt_row = (7, generation, key.source_id, key.copy_id, event_uuid, None, now, 1)
+
+    def fake_sync_execute(query, args=None, settings=None, **kwargs):
+        if "clusterAllReplicas" in query:
+            raise RuntimeError("replica unavailable")
+        return [receipt_row]
+
+    monkeypatch.setattr("posthog.clickhouse.client.sync_execute", fake_sync_execute)
+    with pytest.raises(RuntimeError, match="replica unavailable"):
+        lookup_source_receipts(target_generation=generation, target_table="sharded_events", keys=[key])
 
 
 def test_erase_verifies_tombstone_visibility_before_deleting(monkeypatch) -> None:
     calls = []
+    settings_calls = []
     verify_result = {"value": 0}
 
     def fake_sync_execute(query, args=None, settings=None, **kwargs):
         calls.append(query)
+        settings_calls.append(settings)
         if "INSERT INTO" in query:
             return None
         if "SYSTEM SYNC REPLICA" in query:
@@ -233,6 +305,11 @@ def test_erase_verifies_tombstone_visibility_before_deleting(monkeypatch) -> Non
     assert any("SYSTEM SYNC REPLICA" in query for query in calls)
     assert any("SELECT max(erased)" in query for query in calls)
     assert any("DELETE FROM" in query for query in calls)
+    verify_settings = next(settings for query, settings in zip(calls, settings_calls) if "SELECT max(erased)" in query)
+    assert verify_settings == {
+        "skip_unavailable_shards": 0,
+        "fallback_to_stale_replicas_for_distributed_queries": 0,
+    }
 
 
 class TestEventSourceReceipts(ClickhouseTestMixin, BaseTest):

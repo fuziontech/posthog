@@ -21,18 +21,35 @@ from posthog.dataclasses import frozen
 MAX_SOURCE_RECEIPT_LOOKUP_BATCH = 10_000
 MAX_SOURCE_RECEIPT_JSONL_RECORDS = 1000
 MAX_SOURCE_RECEIPT_JSONL_BYTES = 1 << 20
-_MAX_OPAQUE_FIELD_LENGTH = 512
+_MAX_OPAQUE_FIELD_BYTES = 512
+_MAX_OPAQUE_KEY_BYTES = 1800
+_MAX_TEAM_ID = (1 << 63) - 1
+_GUARD_QUERY_SETTINGS = {
+    "skip_unavailable_shards": 0,
+    "fallback_to_stale_replicas_for_distributed_queries": 0,
+}
 
 
 def _validate_opaque(value: object, name: str) -> str:
-    if not isinstance(value, str) or not value or len(value) > _MAX_OPAQUE_FIELD_LENGTH or "\x00" in value:
-        raise ValueError(f"{name} must be a non-empty opaque string of at most {_MAX_OPAQUE_FIELD_LENGTH} characters")
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise ValueError(f"{name} must be a non-empty opaque string")
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError(f"{name} must be valid UTF-8") from error
+    if len(encoded) > _MAX_OPAQUE_FIELD_BYTES:
+        raise ValueError(f"{name} must be at most {_MAX_OPAQUE_FIELD_BYTES} UTF-8 bytes")
     return value
 
 
+def _validate_opaque_key_bytes(*values: str) -> None:
+    if sum(len(value.encode("utf-8")) for value in values) > _MAX_OPAQUE_KEY_BYTES:
+        raise ValueError(f"copy key must be at most {_MAX_OPAQUE_KEY_BYTES} UTF-8 bytes")
+
+
 def _validate_team_id(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError("team_id must be a positive integer")
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0 or value > _MAX_TEAM_ID:
+        raise ValueError("team_id must be a positive 64-bit integer")
     return value
 
 
@@ -73,6 +90,7 @@ class SourceReceiptKey:
         _validate_opaque(self.target_generation, "target_generation")
         _validate_opaque(self.source_id, "source_id")
         _validate_opaque(self.copy_id, "copy_id")
+        _validate_opaque_key_bytes(self.target_generation, self.source_id, self.copy_id)
 
 
 @frozen
@@ -144,6 +162,7 @@ class SourceReceiptErasureKey:
         _validate_opaque(self.target_generation, "target_generation")
         _validate_opaque(self.source_id, "source_id")
         _validate_opaque(self.copy_id, "copy_id")
+        _validate_opaque_key_bytes(self.target_generation, self.source_id, self.copy_id)
         object.__setattr__(self, "event_uuid", _normalize_event_uuid(self.event_uuid))
 
 
@@ -227,6 +246,10 @@ def _load_receipt_guards(
     guard_params["target_table"] = target_table
     guard_params["target_generation"] = target_generation
     guard_params["cluster"] = cluster
+    guard_key_filters = ", ".join(
+        f"(%(team_id_{index})s, hex(sipHash128(%(source_id_{index})s, %(copy_id_{index})s)))"
+        for index in range(len(unique_keys))
+    )
     query = f"""
         WITH lookup_keys AS (
             SELECT arrayJoin([{tuple_placeholders}]) AS key
@@ -239,14 +262,20 @@ def _load_receipt_guards(
             min(guard.captured_at) AS first_captured_at,
             max(guard.erased) AS erased
         FROM lookup_keys
-        LEFT JOIN clusterAllReplicas(%(cluster)s, {database}.{SHARDED_EVENT_SOURCE_RECEIPT_GUARDS_TABLE}) AS guard
+        LEFT JOIN (
+            SELECT team_id, target_table, target_generation, key_hash, captured_at, erased
+            FROM clusterAllReplicas(%(cluster)s, {database}.{SHARDED_EVENT_SOURCE_RECEIPT_GUARDS_TABLE})
+            WHERE target_table = %(target_table)s
+              AND target_generation = %(target_generation)s
+              AND (team_id, key_hash) IN ({guard_key_filters})
+        ) AS guard
           ON guard.team_id = key.1
          AND guard.target_table = %(target_table)s
          AND guard.target_generation = %(target_generation)s
          AND guard.key_hash = hex(sipHash128(key.2, key.3))
         GROUP BY team_id, source_id, copy_id
     """
-    rows = sync_execute(query, guard_params, workload=Workload.OFFLINE)
+    rows = sync_execute(query, guard_params, settings=_GUARD_QUERY_SETTINGS, workload=Workload.OFFLINE)
     guards: dict[SourceReceiptKey, tuple[datetime, bool]] = {}
     for team_id, source_id, copy_id, guard_count, first_captured_at, erased in rows:
         if not guard_count:
@@ -539,6 +568,7 @@ def _verify_source_receipt_guard_tombstone(
             "source_id": source_id,
             "copy_id": copy_id,
         },
+        settings=_GUARD_QUERY_SETTINGS,
         workload=Workload.OFFLINE,
     )
     if not rows or rows[0][0] != 1:
@@ -621,6 +651,7 @@ def _serialize_source_receipt_line(record: SourceReceiptRecord) -> str:
     if record.guard_captured_at is None:
         raise ValueError("cannot serialize a source receipt without guard evidence")
     receipt = record.receipt
+    recorded_at = min(receipt.recorded_at, record.guard_captured_at)
     line = json.dumps(
         {
             "team_id": receipt.team_id,
@@ -629,7 +660,7 @@ def _serialize_source_receipt_line(record: SourceReceiptRecord) -> str:
             "copy_id": receipt.copy_id,
             "event_uuid": str(record.event_uuid),
             "inserted_at": _format_utc_microseconds(receipt.inserted_at),
-            "recorded_at": _format_utc_microseconds(receipt.recorded_at),
+            "recorded_at": _format_utc_microseconds(recorded_at),
             "_source_inserted_at_version": receipt.source_inserted_at_version,
         },
         ensure_ascii=False,
