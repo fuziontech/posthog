@@ -1,0 +1,377 @@
+from datetime import UTC, datetime
+from uuid import uuid4
+
+import pytest
+from posthog.test.base import BaseTest, ClickhouseTestMixin
+
+from posthog.clickhouse.client import sync_execute
+from posthog.clickhouse.event_source_receipts import (
+    SourceReceipt,
+    SourceReceiptKey,
+    SourceReceiptLookupStatus,
+    deliver_source_receipts,
+    erase_source_receipts,
+    lookup_source_receipts,
+    purge_source_receipts_for_team,
+    resolve_target_generation,
+)
+
+
+@pytest.mark.parametrize("version", [1.0, True, "1", 2])
+def test_source_receipt_rejects_unsupported_version_values(version) -> None:
+    with pytest.raises(ValueError):
+        SourceReceipt(
+            team_id=1,
+            target_generation="generation",
+            source_id="source",
+            copy_id="copy",
+            inserted_at=None,
+            recorded_at=datetime(2026, 1, 1, tzinfo=UTC),
+            source_inserted_at_version=version,
+        )
+
+
+class TestEventSourceReceipts(ClickhouseTestMixin, BaseTest):
+    def _insert_legacy_event(
+        self,
+        *,
+        event_uuid,
+        source_id: str,
+        copy_id: str,
+        inserted_at: str,
+    ) -> None:
+        sync_execute(
+            """
+            INSERT INTO sharded_events
+                (uuid, event, properties, timestamp, team_id, distinct_id, source_id, copy_id, inserted_at, _timestamp)
+            VALUES
+                (%(uuid)s, 'receipt-test', '{}', now64(), %(team_id)s, 'distinct', %(source_id)s, %(copy_id)s, %(inserted_at)s, now())
+            """,
+            {
+                "uuid": event_uuid,
+                "team_id": self.team.pk,
+                "source_id": source_id,
+                "copy_id": copy_id,
+                "inserted_at": inserted_at,
+            },
+        )
+
+    def _lookup(
+        self,
+        source_id: str,
+        copy_id: str,
+        *,
+        target_table: str = "sharded_events",
+        target_generation: str | None = None,
+    ):
+        generation = target_generation or resolve_target_generation(target_table)
+        key = SourceReceiptKey(
+            team_id=self.team.pk,
+            target_generation=generation,
+            source_id=source_id,
+            copy_id=copy_id,
+        )
+        return key, lookup_source_receipts(
+            target_generation=generation,
+            target_table=target_table,
+            keys=[key],
+        )[key]
+
+    def test_captures_stored_clock_null_and_explicit_values(self) -> None:
+        team_id = self.team.pk
+        sync_execute(
+            """
+            INSERT INTO sharded_events
+                (uuid, event, properties, timestamp, team_id, distinct_id, source_id, copy_id, inserted_at, _timestamp)
+            VALUES
+                (%(default_uuid)s, 'receipt-test', '{}', now64(), %(team_id)s, 'distinct', 'source-default', 'copy-default', DEFAULT, now()),
+                (%(null_uuid)s, 'receipt-test', '{}', now64(), %(team_id)s, 'distinct', 'source-null', 'copy-null', NULL, now()),
+                (%(explicit_uuid)s, 'receipt-test', '{}', now64(), %(team_id)s, 'distinct', 'source-explicit', 'copy-explicit', '2026-01-02 03:04:05.123456', now()),
+                (%(empty_uuid)s, 'receipt-test', '{}', now64(), %(team_id)s, 'distinct', '', '', now64(), now())
+            """,
+            {
+                "team_id": team_id,
+                "default_uuid": uuid4(),
+                "null_uuid": uuid4(),
+                "explicit_uuid": uuid4(),
+                "empty_uuid": uuid4(),
+            },
+        )
+
+        stored_default = sync_execute(
+            """
+            SELECT toString(inserted_at)
+            FROM sharded_events
+            WHERE team_id = %(team_id)s AND source_id = 'source-default'
+            """,
+            {"team_id": team_id},
+        )[0][0]
+        _, default_result = self._lookup("source-default", "copy-default")
+        assert default_result.status is SourceReceiptLookupStatus.MATCHED
+        assert default_result.record is not None
+        assert default_result.receipt is not None
+        assert default_result.receipt.inserted_at is not None
+        assert default_result.receipt.inserted_at.strftime("%Y-%m-%d %H:%M:%S.%f") == stored_default
+        assert default_result.receipt.source_inserted_at_version == 1
+        stored_recorded_at = sync_execute(
+            """
+            SELECT toString(captured_at)
+            FROM event_source_receipts
+            WHERE target_table = 'sharded_events'
+              AND target_generation = %(target_generation)s
+              AND team_id = %(team_id)s
+              AND source_id = 'source-default'
+            """,
+            {"team_id": team_id, "target_generation": default_result.key.target_generation},
+        )[0][0]
+        assert default_result.receipt.recorded_at.strftime("%Y-%m-%d %H:%M:%S.%f") == stored_recorded_at
+
+        _, null_result = self._lookup("source-null", "copy-null")
+        assert null_result.status is SourceReceiptLookupStatus.MATCHED
+        assert null_result.receipt is not None
+        assert null_result.receipt.inserted_at is None
+
+        _, explicit_result = self._lookup("source-explicit", "copy-explicit")
+        assert explicit_result.status is SourceReceiptLookupStatus.MATCHED
+        assert explicit_result.receipt is not None
+        assert explicit_result.receipt.inserted_at is not None
+        assert explicit_result.receipt.inserted_at.strftime("%Y-%m-%d %H:%M:%S.%f") == "2026-01-02 03:04:05.123456"
+
+        _, stale_generation_result = self._lookup(
+            "source-explicit", "copy-explicit", target_generation="stale-generation"
+        )
+        assert stale_generation_result.status is SourceReceiptLookupStatus.MISSING
+
+        assert (
+            sync_execute(
+                """
+                SELECT count()
+                FROM event_source_receipts
+                WHERE target_table = 'sharded_events' AND team_id = %(team_id)s
+                """,
+                {"team_id": team_id},
+            )[0][0]
+            == 3
+        )
+
+    def test_captures_native_events_json_receipt(self) -> None:
+        event_uuid = uuid4()
+        sync_execute(
+            """
+            INSERT INTO sharded_events_json
+                (uuid, event, timestamp, team_id, distinct_id, source_id, copy_id, inserted_at, _timestamp)
+            VALUES
+                (%(uuid)s, 'receipt-test', now64(), %(team_id)s, 'distinct', 'source-json', 'copy-json', '2026-01-02 03:04:05.123456', now())
+            """,
+            {"uuid": event_uuid, "team_id": self.team.pk},
+        )
+
+        target_generation = resolve_target_generation("sharded_events_json")
+        key = SourceReceiptKey(
+            team_id=self.team.pk,
+            target_generation=target_generation,
+            source_id="source-json",
+            copy_id="copy-json",
+        )
+        result = lookup_source_receipts(
+            target_generation=target_generation,
+            target_table="sharded_events_json",
+            keys=[key],
+        )[key]
+        assert result.status is SourceReceiptLookupStatus.MATCHED
+        assert result.event_uuid == event_uuid
+        assert result.receipt is not None
+        assert result.receipt.inserted_at is not None
+        assert result.receipt.inserted_at.strftime("%Y-%m-%d %H:%M:%S.%f") == "2026-01-02 03:04:05.123456"
+
+    def test_conflicting_retry_survives_merge_and_fails_closed(self) -> None:
+        event_uuid = uuid4()
+        self._insert_legacy_event(
+            event_uuid=event_uuid,
+            source_id="source-retry",
+            copy_id="copy-retry",
+            inserted_at="2026-01-02 03:04:05.123456",
+        )
+        self._insert_legacy_event(
+            event_uuid=event_uuid,
+            source_id="source-retry",
+            copy_id="copy-retry",
+            inserted_at="2026-01-02 03:04:06.654321",
+        )
+
+        key, result = self._lookup("source-retry", "copy-retry")
+        assert result.status is SourceReceiptLookupStatus.CONFLICTING
+        assert len(result.conflicting_records) == 2
+        assert {
+            record.receipt.inserted_at.strftime("%Y-%m-%d %H:%M:%S.%f")
+            for record in result.conflicting_records
+            if record.receipt.inserted_at is not None
+        } == {"2026-01-02 03:04:05.123456", "2026-01-02 03:04:06.654321"}
+
+        sync_execute("OPTIMIZE TABLE sharded_events FINAL")
+        after_merge = lookup_source_receipts(
+            target_generation=key.target_generation,
+            target_table="sharded_events",
+            keys=[key],
+        )[key]
+        assert after_merge.status is SourceReceiptLookupStatus.CONFLICTING
+        assert len(after_merge.conflicting_records) == 2
+
+        _, missing_result = self._lookup("source-missing", "copy-missing")
+        assert missing_result.status is SourceReceiptLookupStatus.MISSING
+
+    def test_delivers_matched_receipt_with_stored_clock(self) -> None:
+        event_uuid = uuid4()
+        self._insert_legacy_event(
+            event_uuid=event_uuid,
+            source_id="source-deliver",
+            copy_id="copy-deliver",
+            inserted_at="2026-01-02 03:04:05.123456",
+        )
+        generation = resolve_target_generation("sharded_events")
+        key = SourceReceiptKey(
+            team_id=self.team.pk,
+            target_generation=generation,
+            source_id="source-deliver",
+            copy_id="copy-deliver",
+        )
+
+        class Sink:
+            def __init__(self) -> None:
+                self.records = []
+
+            def record_source_receipts(self, records) -> None:
+                self.records.extend(records)
+
+        sink = Sink()
+        results = deliver_source_receipts(
+            sink,
+            target_generation=generation,
+            target_table="sharded_events",
+            keys=[key],
+        )
+        assert results[key].status is SourceReceiptLookupStatus.MATCHED
+        assert len(sink.records) == 1
+        record = sink.records[0]
+        assert record.receipt.key == key
+        assert record.event_uuid == event_uuid
+        assert record.receipt.inserted_at is not None
+        assert record.receipt.inserted_at.strftime("%Y-%m-%d %H:%M:%S.%f") == "2026-01-02 03:04:05.123456"
+        assert record.receipt.recorded_at > datetime(2020, 1, 1, tzinfo=UTC)
+
+    def test_erases_receipts_only_for_the_stored_generation(self) -> None:
+        event_uuid = uuid4()
+        self._insert_legacy_event(
+            event_uuid=event_uuid,
+            source_id="source-erase",
+            copy_id="copy-erase",
+            inserted_at="2026-01-02 03:04:05.123456",
+        )
+        generation = resolve_target_generation("sharded_events")
+        erase_source_receipts(
+            team_id=self.team.pk,
+            target_table="sharded_events",
+            target_generation="stale-generation",
+            source_id="source-erase",
+            copy_id="copy-erase",
+            event_uuid=event_uuid,
+        )
+        _, still_present = self._lookup("source-erase", "copy-erase")
+        assert still_present.status is SourceReceiptLookupStatus.MATCHED
+
+        erase_source_receipts(
+            team_id=self.team.pk,
+            target_table="sharded_events",
+            target_generation=generation,
+            source_id="source-erase",
+            copy_id="copy-erase",
+            event_uuid=event_uuid,
+        )
+        _, erased = self._lookup("source-erase", "copy-erase")
+        assert erased.status is SourceReceiptLookupStatus.MISSING
+
+    def test_erases_exact_copy_and_keeps_other_copy_evidence(self) -> None:
+        event_uuid = uuid4()
+        self._insert_legacy_event(
+            event_uuid=event_uuid,
+            source_id="source-copy-a",
+            copy_id="copy-a",
+            inserted_at="2026-01-02 03:04:05.123456",
+        )
+        self._insert_legacy_event(
+            event_uuid=event_uuid,
+            source_id="source-copy-b",
+            copy_id="copy-b",
+            inserted_at="2026-01-02 03:04:06.654321",
+        )
+        generation = resolve_target_generation("sharded_events")
+        erase_source_receipts(
+            team_id=self.team.pk,
+            target_table="sharded_events",
+            target_generation=generation,
+            source_id="source-copy-a",
+            copy_id="copy-a",
+            event_uuid=event_uuid,
+        )
+        _, erased = self._lookup("source-copy-a", "copy-a")
+        assert erased.status is SourceReceiptLookupStatus.MISSING
+        _, survivor = self._lookup("source-copy-b", "copy-b")
+        assert survivor.status is SourceReceiptLookupStatus.MATCHED
+        assert survivor.event_uuid == event_uuid
+        assert survivor.receipt is not None
+        assert survivor.receipt.inserted_at is not None
+        assert survivor.receipt.inserted_at.strftime("%Y-%m-%d %H:%M:%S.%f") == "2026-01-02 03:04:06.654321"
+
+        purge_source_receipts_for_team(team_id=self.team.pk)
+        _, purged = self._lookup("source-copy-b", "copy-b")
+        assert purged.status is SourceReceiptLookupStatus.MISSING
+
+    def test_lookup_expires_receipts_and_retry_keeps_original_retention(self) -> None:
+        generation = resolve_target_generation("sharded_events")
+        event_uuid = uuid4()
+        params = {
+            "team_id": self.team.pk,
+            "generation": generation,
+            "event_uuid": event_uuid,
+        }
+        sync_execute(
+            """
+            INSERT INTO sharded_event_source_receipts
+                (team_id, target_table, target_generation, source_id, copy_id, event_uuid, inserted_at,
+                 _source_inserted_at_version, captured_at)
+            VALUES
+                (%(team_id)s, 'sharded_events', %(generation)s, 'source-expired', 'copy-expired', %(event_uuid)s,
+                 '2026-01-02 03:04:05.123456', 1, toDateTime64('2020-01-01 00:00:00', 6, 'UTC'))
+            """,
+            params,
+        )
+        _, expired = self._lookup("source-expired", "copy-expired")
+        assert expired.status is SourceReceiptLookupStatus.MISSING
+
+        sync_execute(
+            """
+            INSERT INTO sharded_event_source_receipts
+                (team_id, target_table, target_generation, source_id, copy_id, event_uuid, inserted_at,
+                 _source_inserted_at_version, captured_at)
+            VALUES
+                (%(team_id)s, 'sharded_events', %(generation)s, 'source-expired', 'copy-expired', %(event_uuid)s,
+                 '2026-01-02 03:04:05.123456', 1, now64())
+            """,
+            params,
+        )
+        _, retried = self._lookup("source-expired", "copy-expired")
+        assert retried.status is SourceReceiptLookupStatus.MISSING
+
+        sync_execute(
+            """
+            INSERT INTO sharded_event_source_receipts
+                (team_id, target_table, target_generation, source_id, copy_id, event_uuid, inserted_at,
+                 _source_inserted_at_version, captured_at)
+            VALUES
+                (%(team_id)s, 'sharded_events', %(generation)s, 'source-expired', 'copy-expired', %(event_uuid)s,
+                 '2026-01-02 03:04:06.654321', 1, now64())
+            """,
+            params,
+        )
+        _, conflicting_retry = self._lookup("source-expired", "copy-expired")
+        assert conflicting_retry.status is SourceReceiptLookupStatus.MISSING
