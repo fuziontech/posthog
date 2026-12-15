@@ -1,5 +1,6 @@
-from datetime import UTC, datetime
-from uuid import uuid4
+import json
+from datetime import UTC, datetime, timedelta, timezone
+from uuid import UUID, uuid4
 
 import pytest
 from posthog.test.base import BaseTest, ClickhouseTestMixin
@@ -9,11 +10,13 @@ from posthog.clickhouse.event_source_receipts import (
     SourceReceipt,
     SourceReceiptKey,
     SourceReceiptLookupStatus,
+    SourceReceiptRecord,
     deliver_source_receipts,
     erase_source_receipts,
     lookup_source_receipts,
     purge_source_receipts_for_team,
     resolve_target_generation,
+    serialize_source_receipts_jsonl,
 )
 
 
@@ -29,6 +32,56 @@ def test_source_receipt_rejects_unsupported_version_values(version) -> None:
             recorded_at=datetime(2026, 1, 1, tzinfo=UTC),
             source_inserted_at_version=version,
         )
+
+
+def test_serialize_source_receipts_jsonl_matches_clock_import_contract() -> None:
+    null_record = SourceReceiptRecord(
+        receipt=SourceReceipt(
+            team_id=7,
+            target_generation="sharded_events-v1",
+            source_id="source-null",
+            copy_id="copy-null",
+            inserted_at=None,
+            recorded_at=datetime(2026, 12, 15, 12, 0, 1, 123456, tzinfo=UTC),
+        ),
+        event_uuid=UUID("ABCDEF01-2345-6789-ABCD-EF0123456789"),
+    )
+    offset_record = SourceReceiptRecord(
+        receipt=SourceReceipt(
+            team_id=7,
+            target_generation="sharded_events-v1",
+            source_id="source-offset",
+            copy_id="copy-offset",
+            inserted_at=datetime(2026, 12, 15, 14, 0, 0, 654321, tzinfo=timezone(timedelta(hours=2))),
+            recorded_at=datetime(2026, 12, 15, 14, 0, 1, 1, tzinfo=timezone(timedelta(hours=2))),
+        ),
+        event_uuid=UUID("12345678-1234-5678-9abc-def012345678"),
+    )
+    output = serialize_source_receipts_jsonl([null_record, offset_record])
+    assert output.endswith("\n")
+    assert [json.loads(line) for line in output.splitlines()] == [
+        {
+            "team_id": 7,
+            "source_generation": "sharded_events-v1",
+            "source_id": "source-null",
+            "copy_id": "copy-null",
+            "event_uuid": "abcdef01-2345-6789-abcd-ef0123456789",
+            "inserted_at": None,
+            "recorded_at": "2026-12-15T12:00:01.123456Z",
+            "_source_inserted_at_version": 1,
+        },
+        {
+            "team_id": 7,
+            "source_generation": "sharded_events-v1",
+            "source_id": "source-offset",
+            "copy_id": "copy-offset",
+            "event_uuid": "12345678-1234-5678-9abc-def012345678",
+            "inserted_at": "2026-12-15T12:00:00.654321Z",
+            "recorded_at": "2026-12-15T12:00:01.000001Z",
+            "_source_inserted_at_version": 1,
+        },
+    ]
+    assert serialize_source_receipts_jsonl([]) == ""
 
 
 class TestEventSourceReceipts(ClickhouseTestMixin, BaseTest):
@@ -375,3 +428,84 @@ class TestEventSourceReceipts(ClickhouseTestMixin, BaseTest):
         )
         _, conflicting_retry = self._lookup("source-expired", "copy-expired")
         assert conflicting_retry.status is SourceReceiptLookupStatus.MISSING
+
+    def test_retry_after_ttl_deletion_keeps_original_deadline(self) -> None:
+        generation = resolve_target_generation("sharded_events")
+        old_uuid, retry_uuid = uuid4(), uuid4()
+        params = {
+            "team_id": self.team.pk,
+            "generation": generation,
+            "old_uuid": old_uuid,
+        }
+        sync_execute(
+            """
+            INSERT INTO sharded_event_source_receipts
+                (team_id, target_table, target_generation, source_id, copy_id, event_uuid, inserted_at,
+                 _source_inserted_at_version, captured_at)
+            VALUES
+                (%(team_id)s, 'sharded_events', %(generation)s, 'source-ttl-retry', 'copy-ttl-retry', %(old_uuid)s,
+                 '2026-01-02 03:04:05.123456', 1, toDateTime64('2020-01-01 00:00:00', 6, 'UTC'))
+            """,
+            params,
+        )
+        try:
+            sync_execute("ALTER TABLE sharded_event_source_receipts MODIFY TTL captured_at + INTERVAL 7 DAY DELETE")
+            sync_execute("OPTIMIZE TABLE sharded_event_source_receipts FINAL")
+            assert (
+                sync_execute(
+                    """
+                    SELECT count() FROM event_source_receipts
+                    WHERE team_id = %(team_id)s AND source_id = 'source-ttl-retry' AND copy_id = 'copy-ttl-retry'
+                    """,
+                    params,
+                )[0][0]
+                == 0
+            )
+            self._insert_legacy_event(
+                event_uuid=retry_uuid,
+                source_id="source-ttl-retry",
+                copy_id="copy-ttl-retry",
+                inserted_at="2026-01-02 03:04:06.654321",
+            )
+            _, retried = self._lookup("source-ttl-retry", "copy-ttl-retry")
+            assert retried.status is SourceReceiptLookupStatus.MISSING
+            guard_captured_at = sync_execute(
+                """
+                SELECT toString(min(captured_at))
+                FROM event_source_receipt_guards
+                WHERE team_id = %(team_id)s
+                  AND key_hash = hex(sipHash128('source-ttl-retry', 'copy-ttl-retry'))
+                """,
+                params,
+            )[0][0]
+            assert guard_captured_at == "2020-01-01 00:00:00.000000"
+        finally:
+            sync_execute("ALTER TABLE sharded_event_source_receipts REMOVE TTL")
+
+    def test_erased_link_does_not_return_on_retry(self) -> None:
+        old_uuid, retry_uuid = uuid4(), uuid4()
+        self._insert_legacy_event(
+            event_uuid=old_uuid,
+            source_id="source-erased-retry",
+            copy_id="copy-erased-retry",
+            inserted_at="2026-01-02 03:04:05.123456",
+        )
+        generation = resolve_target_generation("sharded_events")
+        erase_source_receipts(
+            team_id=self.team.pk,
+            target_table="sharded_events",
+            target_generation=generation,
+            source_id="source-erased-retry",
+            copy_id="copy-erased-retry",
+            event_uuid=old_uuid,
+        )
+        _, erased = self._lookup("source-erased-retry", "copy-erased-retry")
+        assert erased.status is SourceReceiptLookupStatus.MISSING
+        self._insert_legacy_event(
+            event_uuid=retry_uuid,
+            source_id="source-erased-retry",
+            copy_id="copy-erased-retry",
+            inserted_at="2026-01-02 03:04:06.654321",
+        )
+        _, after_retry = self._lookup("source-erased-retry", "copy-erased-retry")
+        assert after_retry.status is SourceReceiptLookupStatus.MISSING

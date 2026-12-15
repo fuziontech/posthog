@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -7,9 +8,11 @@ from typing import Protocol
 from uuid import UUID
 
 from posthog.clickhouse.event_source_receipts_schema import (
+    EVENT_SOURCE_RECEIPT_GUARDS_TABLE,
     EVENT_SOURCE_RECEIPT_TARGET_GENERATIONS,
     EVENT_SOURCE_RECEIPT_TTL_DAYS,
     EVENT_SOURCE_RECEIPTS_TABLE,
+    SHARDED_EVENT_SOURCE_RECEIPT_GUARDS_TABLE,
     SHARDED_EVENT_SOURCE_RECEIPTS_TABLE,
     SOURCE_INSERTED_AT_VERSION,
 )
@@ -198,6 +201,53 @@ def _lookup_placeholders(keys: Sequence[SourceReceiptKey]) -> tuple[str, dict[st
     return ", ".join(tuples), params
 
 
+def _load_receipt_guards(
+    *,
+    target_generation: str,
+    target_table: str,
+    unique_keys: Sequence[SourceReceiptKey],
+    database: str,
+) -> dict[SourceReceiptKey, tuple[datetime, bool]]:
+    from posthog.clickhouse.client import sync_execute
+    from posthog.clickhouse.workload import Workload
+
+    tuple_placeholders, guard_params = _lookup_placeholders(unique_keys)
+    guard_params["target_table"] = target_table
+    guard_params["target_generation"] = target_generation
+    query = f"""
+        WITH lookup_keys AS (
+            SELECT arrayJoin([{tuple_placeholders}]) AS key
+        )
+        SELECT
+            key.1 AS team_id,
+            key.2 AS source_id,
+            key.3 AS copy_id,
+            countIf(guard.key_hash != '') AS guard_count,
+            min(guard.captured_at) AS first_captured_at,
+            max(guard.erased) AS erased
+        FROM lookup_keys
+        LEFT JOIN {database}.{EVENT_SOURCE_RECEIPT_GUARDS_TABLE} AS guard
+          ON guard.team_id = key.1
+         AND guard.target_table = %(target_table)s
+         AND guard.target_generation = %(target_generation)s
+         AND guard.key_hash = hex(sipHash128(key.2, key.3))
+        GROUP BY team_id, source_id, copy_id
+    """
+    rows = sync_execute(query, guard_params, workload=Workload.OFFLINE)
+    guards: dict[SourceReceiptKey, tuple[datetime, bool]] = {}
+    for team_id, source_id, copy_id, guard_count, first_captured_at, erased in rows:
+        if not guard_count:
+            continue
+        key = SourceReceiptKey(
+            team_id=team_id,
+            target_generation=target_generation,
+            source_id=source_id,
+            copy_id=copy_id,
+        )
+        guards[key] = (_normalize_utc_datetime(first_captured_at, "captured_at"), bool(erased))
+    return guards
+
+
 def lookup_source_receipts(
     *,
     target_generation: str,
@@ -242,6 +292,12 @@ def lookup_source_receipts(
                  _source_inserted_at_version
     """
     rows = sync_execute(query, params, workload=Workload.OFFLINE)
+    guards = _load_receipt_guards(
+        target_generation=target_generation,
+        target_table=target_table,
+        unique_keys=unique_keys,
+        database=database,
+    )
 
     records_by_key: dict[SourceReceiptKey, dict[tuple[object, ...], SourceReceiptRecord]] = {
         key: {} for key in unique_keys
@@ -275,6 +331,29 @@ def lookup_source_receipts(
     results: dict[SourceReceiptKey, SourceReceiptLookupResult] = {}
     for key in unique_keys:
         unique_records = list(records_by_key[key].values())
+        guard = guards.get(key)
+        if guard is not None:
+            first_captured_at, erased = guard
+            if erased or first_captured_at <= expires_before:
+                results[key] = SourceReceiptLookupResult(key=key, status=SourceReceiptLookupStatus.MISSING)
+                continue
+            unique_records = [
+                record
+                if record.receipt.recorded_at <= first_captured_at
+                else SourceReceiptRecord(
+                    receipt=SourceReceipt(
+                        team_id=record.receipt.team_id,
+                        target_generation=record.receipt.target_generation,
+                        source_id=record.receipt.source_id,
+                        copy_id=record.receipt.copy_id,
+                        inserted_at=record.receipt.inserted_at,
+                        recorded_at=first_captured_at,
+                        source_inserted_at_version=record.receipt.source_inserted_at_version,
+                    ),
+                    event_uuid=record.event_uuid,
+                )
+                for record in unique_records
+            ]
         if not unique_records or min(record.receipt.recorded_at for record in unique_records) <= expires_before:
             results[key] = SourceReceiptLookupResult(key=key, status=SourceReceiptLookupStatus.MISSING)
         elif len(unique_records) == 1:
@@ -333,7 +412,11 @@ def resolve_target_generation(target_table: str) -> str:
         raise ValueError(f"target table {target_table!r} has no source receipt generation") from error
 
 
-def _delete_source_receipts(conditions: Sequence[str], params: dict[str, object]) -> None:
+def _delete_source_receipt_rows(
+    table: str,
+    conditions: Sequence[str],
+    params: dict[str, object],
+) -> None:
     from django.conf import settings
 
     from posthog.clickhouse.client import sync_execute
@@ -342,11 +425,51 @@ def _delete_source_receipts(conditions: Sequence[str], params: dict[str, object]
 
     database = settings.CLICKHOUSE_DATABASE
     query = f"""
-        DELETE FROM {database}.{SHARDED_EVENT_SOURCE_RECEIPTS_TABLE}
+        DELETE FROM {database}.{table}
         {ON_CLUSTER_CLAUSE()}
         WHERE {" AND ".join(conditions)}
     """
     sync_execute(query, params, workload=Workload.OFFLINE)
+
+
+def _insert_source_receipt_guard_tombstone(
+    *,
+    team_id: int,
+    target_table: str,
+    target_generation: str,
+    source_id: str,
+    copy_id: str,
+) -> None:
+    from django.conf import settings
+
+    from posthog.clickhouse.client import sync_execute
+    from posthog.clickhouse.workload import Workload
+
+    database = settings.CLICKHOUSE_DATABASE
+    query = f"""
+        INSERT INTO {database}.{EVENT_SOURCE_RECEIPT_GUARDS_TABLE}
+            (team_id, target_table, target_generation, key_hash, captured_at, erased, _version)
+        SELECT
+            %(team_id)s,
+            %(target_table)s,
+            %(target_generation)s,
+            hex(sipHash128(%(source_id)s, %(copy_id)s)),
+            now64(),
+            1,
+            toInt64(9223372036854775807)
+    """
+    sync_execute(
+        query,
+        {
+            "team_id": team_id,
+            "target_table": target_table,
+            "target_generation": target_generation,
+            "source_id": source_id,
+            "copy_id": copy_id,
+        },
+        settings={"insert_distributed_sync": 1},
+        workload=Workload.OFFLINE,
+    )
 
 
 def erase_source_receipts(
@@ -366,7 +489,15 @@ def erase_source_receipts(
         copy_id=copy_id,
         event_uuid=_normalize_event_uuid(event_uuid),
     )
-    _delete_source_receipts(
+    _insert_source_receipt_guard_tombstone(
+        team_id=key.team_id,
+        target_table=key.target_table,
+        target_generation=key.target_generation,
+        source_id=key.source_id,
+        copy_id=key.copy_id,
+    )
+    _delete_source_receipt_rows(
+        SHARDED_EVENT_SOURCE_RECEIPTS_TABLE,
         [
             "team_id = %(team_id)s",
             "target_table = %(target_table)s",
@@ -388,4 +519,41 @@ def erase_source_receipts(
 
 def purge_source_receipts_for_team(*, team_id: int) -> None:
     _validate_team_id(team_id)
-    _delete_source_receipts(["team_id = %(team_id)s"], {"team_id": team_id})
+    _delete_source_receipt_rows(SHARDED_EVENT_SOURCE_RECEIPTS_TABLE, ["team_id = %(team_id)s"], {"team_id": team_id})
+    _delete_source_receipt_rows(
+        SHARDED_EVENT_SOURCE_RECEIPT_GUARDS_TABLE,
+        ["team_id = %(team_id)s"],
+        {"team_id": team_id},
+    )
+
+
+def _format_utc_microseconds(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    normalized = _normalize_utc_datetime(value, "clock")
+    return normalized.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def serialize_source_receipts_jsonl(records: Sequence[SourceReceiptRecord]) -> str:
+    lines: list[str] = []
+    for record in records:
+        if not isinstance(record, SourceReceiptRecord):
+            raise TypeError("records must contain SourceReceiptRecord values")
+        receipt = record.receipt
+        lines.append(
+            json.dumps(
+                {
+                    "team_id": receipt.team_id,
+                    "source_generation": receipt.target_generation,
+                    "source_id": receipt.source_id,
+                    "copy_id": receipt.copy_id,
+                    "event_uuid": str(record.event_uuid),
+                    "inserted_at": _format_utc_microseconds(receipt.inserted_at),
+                    "recorded_at": _format_utc_microseconds(receipt.recorded_at),
+                    "_source_inserted_at_version": receipt.source_inserted_at_version,
+                },
+                ensure_ascii=True,
+                separators=(",", ":"),
+            )
+        )
+    return "\n".join(lines) + ("\n" if lines else "")
