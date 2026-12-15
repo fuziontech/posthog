@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Protocol
@@ -19,6 +19,8 @@ from posthog.clickhouse.event_source_receipts_schema import (
 from posthog.dataclasses import frozen
 
 MAX_SOURCE_RECEIPT_LOOKUP_BATCH = 10_000
+MAX_SOURCE_RECEIPT_JSONL_RECORDS = 1000
+MAX_SOURCE_RECEIPT_JSONL_BYTES = 1 << 20
 _MAX_OPAQUE_FIELD_LENGTH = 512
 
 
@@ -113,11 +115,18 @@ class SourceReceipt:
 class SourceReceiptRecord:
     receipt: SourceReceipt
     event_uuid: UUID
+    guard_captured_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.receipt, SourceReceipt):
             raise TypeError("receipt must be a SourceReceipt")
         object.__setattr__(self, "event_uuid", _normalize_event_uuid(self.event_uuid))
+        if self.guard_captured_at is not None:
+            object.__setattr__(
+                self,
+                "guard_captured_at",
+                _normalize_utc_datetime(self.guard_captured_at, "guard_captured_at"),
+            )
 
 
 @frozen
@@ -159,6 +168,8 @@ class SourceReceiptLookupResult:
         if self.status is SourceReceiptLookupStatus.MATCHED:
             if self.record is None or self.conflicting_records:
                 raise ValueError("a matched result requires exactly one record")
+            if self.record.guard_captured_at is None:
+                raise ValueError("a matched result requires guard evidence")
         elif self.status is SourceReceiptLookupStatus.MISSING:
             if self.record is not None or self.conflicting_records:
                 raise ValueError("a missing result cannot carry records")
@@ -207,6 +218,7 @@ def _load_receipt_guards(
     target_table: str,
     unique_keys: Sequence[SourceReceiptKey],
     database: str,
+    cluster: str,
 ) -> dict[SourceReceiptKey, tuple[datetime, bool]]:
     from posthog.clickhouse.client import sync_execute
     from posthog.clickhouse.workload import Workload
@@ -214,6 +226,7 @@ def _load_receipt_guards(
     tuple_placeholders, guard_params = _lookup_placeholders(unique_keys)
     guard_params["target_table"] = target_table
     guard_params["target_generation"] = target_generation
+    guard_params["cluster"] = cluster
     query = f"""
         WITH lookup_keys AS (
             SELECT arrayJoin([{tuple_placeholders}]) AS key
@@ -226,7 +239,7 @@ def _load_receipt_guards(
             min(guard.captured_at) AS first_captured_at,
             max(guard.erased) AS erased
         FROM lookup_keys
-        LEFT JOIN {database}.{EVENT_SOURCE_RECEIPT_GUARDS_TABLE} AS guard
+        LEFT JOIN clusterAllReplicas(%(cluster)s, {database}.{SHARDED_EVENT_SOURCE_RECEIPT_GUARDS_TABLE}) AS guard
           ON guard.team_id = key.1
          AND guard.target_table = %(target_table)s
          AND guard.target_generation = %(target_generation)s
@@ -244,7 +257,13 @@ def _load_receipt_guards(
             source_id=source_id,
             copy_id=copy_id,
         )
-        guards[key] = (_normalize_utc_datetime(first_captured_at, "captured_at"), bool(erased))
+        first_captured_at = _normalize_utc_datetime(first_captured_at, "captured_at")
+        erased_flag = bool(erased)
+        existing = guards.get(key)
+        if existing is None:
+            guards[key] = (first_captured_at, erased_flag)
+        else:
+            guards[key] = (min(existing[0], first_captured_at), existing[1] or erased_flag)
     return guards
 
 
@@ -297,6 +316,7 @@ def lookup_source_receipts(
         target_table=target_table,
         unique_keys=unique_keys,
         database=database,
+        cluster=settings.CLICKHOUSE_CLUSTER,
     )
 
     records_by_key: dict[SourceReceiptKey, dict[tuple[object, ...], SourceReceiptRecord]] = {
@@ -332,28 +352,29 @@ def lookup_source_receipts(
     for key in unique_keys:
         unique_records = list(records_by_key[key].values())
         guard = guards.get(key)
-        if guard is not None:
-            first_captured_at, erased = guard
-            if erased or first_captured_at <= expires_before:
-                results[key] = SourceReceiptLookupResult(key=key, status=SourceReceiptLookupStatus.MISSING)
-                continue
-            unique_records = [
-                record
-                if record.receipt.recorded_at <= first_captured_at
-                else SourceReceiptRecord(
-                    receipt=SourceReceipt(
-                        team_id=record.receipt.team_id,
-                        target_generation=record.receipt.target_generation,
-                        source_id=record.receipt.source_id,
-                        copy_id=record.receipt.copy_id,
-                        inserted_at=record.receipt.inserted_at,
-                        recorded_at=first_captured_at,
-                        source_inserted_at_version=record.receipt.source_inserted_at_version,
-                    ),
-                    event_uuid=record.event_uuid,
-                )
-                for record in unique_records
-            ]
+        if guard is None:
+            results[key] = SourceReceiptLookupResult(key=key, status=SourceReceiptLookupStatus.MISSING)
+            continue
+        first_captured_at, erased = guard
+        if erased or first_captured_at <= expires_before:
+            results[key] = SourceReceiptLookupResult(key=key, status=SourceReceiptLookupStatus.MISSING)
+            continue
+        unique_records = [
+            SourceReceiptRecord(
+                receipt=SourceReceipt(
+                    team_id=record.receipt.team_id,
+                    target_generation=record.receipt.target_generation,
+                    source_id=record.receipt.source_id,
+                    copy_id=record.receipt.copy_id,
+                    inserted_at=record.receipt.inserted_at,
+                    recorded_at=min(record.receipt.recorded_at, first_captured_at),
+                    source_inserted_at_version=record.receipt.source_inserted_at_version,
+                ),
+                event_uuid=record.event_uuid,
+                guard_captured_at=first_captured_at,
+            )
+            for record in unique_records
+        ]
         if not unique_records or min(record.receipt.recorded_at for record in unique_records) <= expires_before:
             results[key] = SourceReceiptLookupResult(key=key, status=SourceReceiptLookupStatus.MISSING)
         elif len(unique_records) == 1:
@@ -472,6 +493,58 @@ def _insert_source_receipt_guard_tombstone(
     )
 
 
+def _sync_source_receipt_guard_replicas() -> None:
+    from django.conf import settings
+
+    from posthog.clickhouse.client import sync_execute
+    from posthog.clickhouse.cluster import ON_CLUSTER_CLAUSE
+    from posthog.clickhouse.workload import Workload
+
+    database = settings.CLICKHOUSE_DATABASE
+    query = f"""
+        SYSTEM SYNC REPLICA {ON_CLUSTER_CLAUSE()} {database}.{SHARDED_EVENT_SOURCE_RECEIPT_GUARDS_TABLE} LIGHTWEIGHT
+    """
+    sync_execute(query, workload=Workload.OFFLINE)
+
+
+def _verify_source_receipt_guard_tombstone(
+    *,
+    team_id: int,
+    target_table: str,
+    target_generation: str,
+    source_id: str,
+    copy_id: str,
+) -> None:
+    from django.conf import settings
+
+    from posthog.clickhouse.client import sync_execute
+    from posthog.clickhouse.workload import Workload
+
+    database = settings.CLICKHOUSE_DATABASE
+    query = f"""
+        SELECT max(erased)
+        FROM clusterAllReplicas(%(cluster)s, {database}.{SHARDED_EVENT_SOURCE_RECEIPT_GUARDS_TABLE})
+        WHERE team_id = %(team_id)s
+          AND target_table = %(target_table)s
+          AND target_generation = %(target_generation)s
+          AND key_hash = hex(sipHash128(%(source_id)s, %(copy_id)s))
+    """
+    rows = sync_execute(
+        query,
+        {
+            "cluster": settings.CLICKHOUSE_CLUSTER,
+            "team_id": team_id,
+            "target_table": target_table,
+            "target_generation": target_generation,
+            "source_id": source_id,
+            "copy_id": copy_id,
+        },
+        workload=Workload.OFFLINE,
+    )
+    if not rows or rows[0][0] != 1:
+        raise RuntimeError("source receipt guard tombstone is not visible")
+
+
 def erase_source_receipts(
     *,
     team_id: int,
@@ -490,6 +563,14 @@ def erase_source_receipts(
         event_uuid=_normalize_event_uuid(event_uuid),
     )
     _insert_source_receipt_guard_tombstone(
+        team_id=key.team_id,
+        target_table=key.target_table,
+        target_generation=key.target_generation,
+        source_id=key.source_id,
+        copy_id=key.copy_id,
+    )
+    _sync_source_receipt_guard_replicas()
+    _verify_source_receipt_guard_tombstone(
         team_id=key.team_id,
         target_table=key.target_table,
         target_generation=key.target_generation,
@@ -534,26 +615,66 @@ def _format_utc_microseconds(value: datetime | None) -> str | None:
     return normalized.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _serialize_source_receipt_line(record: SourceReceiptRecord) -> str:
+    if not isinstance(record, SourceReceiptRecord):
+        raise TypeError("records must contain SourceReceiptRecord values")
+    if record.guard_captured_at is None:
+        raise ValueError("cannot serialize a source receipt without guard evidence")
+    receipt = record.receipt
+    line = json.dumps(
+        {
+            "team_id": receipt.team_id,
+            "source_generation": receipt.target_generation,
+            "source_id": receipt.source_id,
+            "copy_id": receipt.copy_id,
+            "event_uuid": str(record.event_uuid),
+            "inserted_at": _format_utc_microseconds(receipt.inserted_at),
+            "recorded_at": _format_utc_microseconds(receipt.recorded_at),
+            "_source_inserted_at_version": receipt.source_inserted_at_version,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    try:
+        line.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError("source receipt contains an unpaired surrogate") from error
+    return line
+
+
 def serialize_source_receipts_jsonl(records: Sequence[SourceReceiptRecord]) -> str:
+    if len(records) > MAX_SOURCE_RECEIPT_JSONL_RECORDS:
+        raise ValueError(f"at most {MAX_SOURCE_RECEIPT_JSONL_RECORDS} source receipts fit in one JSONL batch")
     lines: list[str] = []
+    byte_count = 0
     for record in records:
-        if not isinstance(record, SourceReceiptRecord):
-            raise TypeError("records must contain SourceReceiptRecord values")
-        receipt = record.receipt
-        lines.append(
-            json.dumps(
-                {
-                    "team_id": receipt.team_id,
-                    "source_generation": receipt.target_generation,
-                    "source_id": receipt.source_id,
-                    "copy_id": receipt.copy_id,
-                    "event_uuid": str(record.event_uuid),
-                    "inserted_at": _format_utc_microseconds(receipt.inserted_at),
-                    "recorded_at": _format_utc_microseconds(receipt.recorded_at),
-                    "_source_inserted_at_version": receipt.source_inserted_at_version,
-                },
-                ensure_ascii=True,
-                separators=(",", ":"),
-            )
-        )
-    return "\n".join(lines) + ("\n" if lines else "")
+        line = _serialize_source_receipt_line(record)
+        byte_count += len(line.encode("utf-8")) + 1
+        if byte_count > MAX_SOURCE_RECEIPT_JSONL_BYTES:
+            raise ValueError(f"source receipt JSONL batch exceeds {MAX_SOURCE_RECEIPT_JSONL_BYTES} bytes")
+        lines.append(line + "\n")
+    return "".join(lines)
+
+
+def iter_source_receipts_jsonl_batches(records: Sequence[SourceReceiptRecord]) -> Iterator[str]:
+    batch: list[str] = []
+    byte_count = 0
+    for record in records:
+        line = _serialize_source_receipt_line(record)
+        line_bytes = len(line.encode("utf-8")) + 1
+        if line_bytes > MAX_SOURCE_RECEIPT_JSONL_BYTES:
+            raise ValueError(f"source receipt JSONL record exceeds {MAX_SOURCE_RECEIPT_JSONL_BYTES} bytes")
+        if batch and (
+            len(batch) >= MAX_SOURCE_RECEIPT_JSONL_RECORDS or byte_count + line_bytes > MAX_SOURCE_RECEIPT_JSONL_BYTES
+        ):
+            yield "".join(batch)
+            batch = []
+            byte_count = 0
+        batch.append(line + "\n")
+        byte_count += line_bytes
+        if len(batch) >= MAX_SOURCE_RECEIPT_JSONL_RECORDS:
+            yield "".join(batch)
+            batch = []
+            byte_count = 0
+    if batch:
+        yield "".join(batch)

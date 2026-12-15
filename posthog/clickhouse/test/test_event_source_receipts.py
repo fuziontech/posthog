@@ -7,12 +7,15 @@ from posthog.test.base import BaseTest, ClickhouseTestMixin
 
 from posthog.clickhouse.client import sync_execute
 from posthog.clickhouse.event_source_receipts import (
+    MAX_SOURCE_RECEIPT_JSONL_BYTES,
+    MAX_SOURCE_RECEIPT_JSONL_RECORDS,
     SourceReceipt,
     SourceReceiptKey,
     SourceReceiptLookupStatus,
     SourceReceiptRecord,
     deliver_source_receipts,
     erase_source_receipts,
+    iter_source_receipts_jsonl_batches,
     lookup_source_receipts,
     purge_source_receipts_for_team,
     resolve_target_generation,
@@ -34,6 +37,28 @@ def test_source_receipt_rejects_unsupported_version_values(version) -> None:
         )
 
 
+def _receipt_record(
+    *,
+    index: int = 0,
+    source_id: str = "source",
+    copy_id: str = "copy",
+    guard_captured_at: datetime | None = datetime(2026, 12, 15, 12, 0, 1, 123456, tzinfo=UTC),
+) -> SourceReceiptRecord:
+    recorded_at = datetime(2026, 12, 15, 12, 0, 1, 123456, tzinfo=UTC)
+    return SourceReceiptRecord(
+        receipt=SourceReceipt(
+            team_id=7,
+            target_generation="sharded_events-v1",
+            source_id=source_id,
+            copy_id=copy_id,
+            inserted_at=None,
+            recorded_at=recorded_at,
+        ),
+        event_uuid=UUID(f"00000000-0000-4000-8000-{index:012d}"),
+        guard_captured_at=guard_captured_at,
+    )
+
+
 def test_serialize_source_receipts_jsonl_matches_clock_import_contract() -> None:
     null_record = SourceReceiptRecord(
         receipt=SourceReceipt(
@@ -45,6 +70,7 @@ def test_serialize_source_receipts_jsonl_matches_clock_import_contract() -> None
             recorded_at=datetime(2026, 12, 15, 12, 0, 1, 123456, tzinfo=UTC),
         ),
         event_uuid=UUID("ABCDEF01-2345-6789-ABCD-EF0123456789"),
+        guard_captured_at=datetime(2026, 12, 15, 12, 0, 1, 123456, tzinfo=UTC),
     )
     offset_record = SourceReceiptRecord(
         receipt=SourceReceipt(
@@ -56,6 +82,7 @@ def test_serialize_source_receipts_jsonl_matches_clock_import_contract() -> None
             recorded_at=datetime(2026, 12, 15, 14, 0, 1, 1, tzinfo=timezone(timedelta(hours=2))),
         ),
         event_uuid=UUID("12345678-1234-5678-9abc-def012345678"),
+        guard_captured_at=datetime(2026, 12, 15, 14, 0, 1, 1, tzinfo=timezone(timedelta(hours=2))),
     )
     output = serialize_source_receipts_jsonl([null_record, offset_record])
     assert output.endswith("\n")
@@ -82,6 +109,130 @@ def test_serialize_source_receipts_jsonl_matches_clock_import_contract() -> None
         },
     ]
     assert serialize_source_receipts_jsonl([]) == ""
+
+
+def test_serializer_refuses_unguarded_evidence() -> None:
+    unguarded = _receipt_record(guard_captured_at=None)
+    with pytest.raises(ValueError, match="guard evidence"):
+        serialize_source_receipts_jsonl([unguarded])
+    with pytest.raises(ValueError, match="guard evidence"):
+        list(iter_source_receipts_jsonl_batches([unguarded]))
+
+
+def test_jsonl_batches_respect_record_and_byte_bounds() -> None:
+    records = [_receipt_record(index=index) for index in range(MAX_SOURCE_RECEIPT_JSONL_RECORDS + 1)]
+    batches = list(iter_source_receipts_jsonl_batches(records))
+    assert [len(batch.splitlines()) for batch in batches] == [MAX_SOURCE_RECEIPT_JSONL_RECORDS, 1]
+    assert all(len(batch.encode("utf-8")) <= MAX_SOURCE_RECEIPT_JSONL_BYTES for batch in batches)
+    with pytest.raises(ValueError):
+        serialize_source_receipts_jsonl(records)
+
+    multibyte_records = [_receipt_record(index=index, source_id="é" * 512, copy_id="é" * 512) for index in range(600)]
+    multibyte_batches = list(iter_source_receipts_jsonl_batches(multibyte_records))
+    assert len(multibyte_batches) > 1
+    assert all(len(batch.encode("utf-8")) <= MAX_SOURCE_RECEIPT_JSONL_BYTES for batch in multibyte_batches)
+    assert sum(len(batch.splitlines()) for batch in multibyte_batches) == len(multibyte_records)
+    assert all(len(batch.splitlines()) <= MAX_SOURCE_RECEIPT_JSONL_RECORDS for batch in multibyte_batches)
+    assert "é" in multibyte_batches[0]
+    with pytest.raises(ValueError):
+        serialize_source_receipts_jsonl(multibyte_records)
+
+    per_line = len(serialize_source_receipts_jsonl([multibyte_records[0]]).encode("utf-8"))
+    records_by_bytes = MAX_SOURCE_RECEIPT_JSONL_BYTES // per_line
+    assert records_by_bytes < MAX_SOURCE_RECEIPT_JSONL_RECORDS
+    boundary_records = [
+        _receipt_record(index=index, source_id="é" * 512, copy_id="é" * 512) for index in range(records_by_bytes + 1)
+    ]
+    boundary_batches = list(iter_source_receipts_jsonl_batches(boundary_records))
+    assert [len(batch.splitlines()) for batch in boundary_batches] == [records_by_bytes, 1]
+    assert len(boundary_batches[0].encode("utf-8")) == records_by_bytes * per_line
+    assert len(boundary_batches[0].encode("utf-8")) + per_line > MAX_SOURCE_RECEIPT_JSONL_BYTES
+
+
+def test_lookup_requires_guard_even_when_receipt_is_visible(monkeypatch) -> None:
+    generation = resolve_target_generation("sharded_events")
+    key = SourceReceiptKey(team_id=7, target_generation=generation, source_id="source-lag", copy_id="copy-lag")
+    event_uuid = uuid4()
+    now = datetime.now(UTC)
+    receipt_row = (7, generation, key.source_id, key.copy_id, event_uuid, None, now, 1)
+
+    def fake_sync_execute(query, args=None, settings=None, **kwargs):
+        if "clusterAllReplicas" in query:
+            return []
+        return [receipt_row]
+
+    monkeypatch.setattr("posthog.clickhouse.client.sync_execute", fake_sync_execute)
+    result = lookup_source_receipts(target_generation=generation, target_table="sharded_events", keys=[key])[key]
+    assert result.status is SourceReceiptLookupStatus.MISSING
+
+
+def test_lookup_treats_any_replica_tombstone_as_erased(monkeypatch) -> None:
+    generation = resolve_target_generation("sharded_events")
+    key = SourceReceiptKey(team_id=7, target_generation=generation, source_id="source-stale", copy_id="copy-stale")
+    event_uuid = uuid4()
+    now = datetime.now(UTC)
+    receipt_row = (7, generation, key.source_id, key.copy_id, event_uuid, None, now, 1)
+    guard_rows = [
+        (7, key.source_id, key.copy_id, 1, now, 0),
+        (7, key.source_id, key.copy_id, 1, now, 1),
+    ]
+    queries = []
+
+    def fake_sync_execute(query, args=None, settings=None, **kwargs):
+        queries.append(query)
+        if "clusterAllReplicas" in query:
+            return guard_rows
+        return [receipt_row]
+
+    monkeypatch.setattr("posthog.clickhouse.client.sync_execute", fake_sync_execute)
+    result = lookup_source_receipts(target_generation=generation, target_table="sharded_events", keys=[key])[key]
+    assert result.status is SourceReceiptLookupStatus.MISSING
+    assert any("clusterAllReplicas" in query for query in queries)
+
+
+def test_erase_verifies_tombstone_visibility_before_deleting(monkeypatch) -> None:
+    calls = []
+    verify_result = {"value": 0}
+
+    def fake_sync_execute(query, args=None, settings=None, **kwargs):
+        calls.append(query)
+        if "INSERT INTO" in query:
+            return None
+        if "SYSTEM SYNC REPLICA" in query:
+            return None
+        if "SELECT max(erased)" in query:
+            return [(verify_result["value"],)]
+        if "DELETE FROM" in query:
+            return None
+        raise AssertionError(f"unexpected query: {query}")
+
+    monkeypatch.setattr("posthog.clickhouse.client.sync_execute", fake_sync_execute)
+    with pytest.raises(RuntimeError, match="tombstone is not visible"):
+        erase_source_receipts(
+            team_id=7,
+            target_table="sharded_events",
+            target_generation="sharded_events-v1",
+            source_id="source-erase-check",
+            copy_id="copy-erase-check",
+            event_uuid=uuid4(),
+        )
+    assert not any("DELETE FROM" in query for query in calls)
+    assert any("SYSTEM SYNC REPLICA" in query for query in calls)
+
+    calls.clear()
+    verify_result["value"] = 1
+    erase_source_receipts(
+        team_id=7,
+        target_table="sharded_events",
+        target_generation="sharded_events-v1",
+        source_id="source-erase-check",
+        copy_id="copy-erase-check",
+        event_uuid=uuid4(),
+    )
+    assert any("INSERT INTO" in query for query in calls)
+    assert any("SYSTEM SYNC REPLICA" in query for query in calls)
+    assert any("SELECT max(erased)" in query for query in calls)
+    assert any("DELETE FROM" in query for query in calls)
 
 
 class TestEventSourceReceipts(ClickhouseTestMixin, BaseTest):
